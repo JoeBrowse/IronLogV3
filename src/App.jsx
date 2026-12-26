@@ -1212,6 +1212,37 @@ function quoteOfTheDay(date) {
 
 const RELEASE_NOTES = [
   {
+    version: "1.30.0",
+    released: "2026-12-23",
+    headline: "Reorder the days you are running, and a cardio log that tells you when you have beaten yourself.",
+    items: [
+      {
+        title: "Change the order of your workouts",
+        body: "A running programme let you change what was in each day but never the order the days came in, so a Push/Pull/Legs block stayed Push/Pull/Legs until you scrapped it and built another. There is a Reorder button above the workout list now: tap it and the days are shown in the order you cycle through them, with up and down arrows on each one. The new order saves the moment you tap it, and nothing you have logged is touched.",
+      },
+      {
+        title: "It tells you what you are training next",
+        body: "Which session comes next is worked out from the cycle, so moving a day can change it \u2014 that is usually the point, since moving Legs above Pull is how you get legs next. The reorder list names the next session at the top and updates it as you move things, so you can see what you have done rather than find out at the gym.",
+      },
+      {
+        title: "Free Workout and Log Cardio, side by side",
+        body: "Under the programme card, one button reading \u201cNew programme or free workout\u201d has become two. Free Workout goes straight to a one-off session instead of to a menu about it, and Log Cardio opens the cardio form at the foot of Home and scrolls you down to it. Starting a new programme has moved to the Programme screen, beside the one it would replace. With no programme running, the pair under Start Workout is Start Programme and Log Cardio, so cardio is one tap from Home either way.",
+      },
+      {
+        title: "Cardio records",
+        body: "The cardio log now marks the entries that hold a record: your furthest, your longest and your fastest, worked out for each activity on its own so a bike ride is never measured against a swim. Fill in the form and it tells you before you save whether what you have just done beats any of them. An activity needs two entries behind it before either counts \u2014 your first run is not a personal best, it is just your first run.",
+      },
+      {
+        title: "A clearer cardio form",
+        body: "The time and distance boxes have labels above them rather than placeholder text that vanishes the moment you type, so the 30 you just entered is still obviously minutes. A line under them reads back what the app has understood \u2014 duration, distance and the pace it works out \u2014 and the RPE scale has Easy, Hard and All Out written under it instead of ten bare numbers.",
+      },
+      {
+        title: "The cardio list scrolls",
+        body: "It showed the four most recent activities and there was no way to reach the fifth. It is the whole history now, in a box the same height, scrolling inside itself rather than taking the page with it.",
+      },
+    ],
+  },
+  {
     version: "1.29.0",
     released: "2026-10-26",
     headline: "The Strava strength file is gone; sharing works the way it did.",
@@ -4055,6 +4086,76 @@ function activityPace(a) {
   const split = secs / unitsCovered;
   const label = type.pace.replace("min", "");
   return `${Math.floor(split / 60)}:${String(Math.round(split % 60)).padStart(2, "0")} ${label}`;
+}
+
+/* Cardio records.
+
+   Three things worth beating, per activity: the furthest you have gone,
+   the longest you have been out, and the fastest you have covered it.
+   Kept per activity because a bike ride measured against a swim is not a
+   record, it is a category error — and "Other" is split by the name you
+   gave it, so Tennis is not compared with Kayaking.
+
+   Comparison is by speed rather than by pace, because higher is better
+   whatever unit the sport counts in, and the readout still prints the
+   pace the sport actually uses. An activity needs two entries with the
+   figure in question before either is a record: on the day you log your
+   first run it is trivially your best one, which tells you nothing. */
+function activityKey(a) {
+  const type = (a || {}).type || "run";
+  if (type !== "other") return type;
+  return `other:${(((a || {}).name) || "").trim().toLowerCase()}`;
+}
+
+function activitySpeed(a) {
+  const secs = activitySeconds(a);
+  const dist = parseFloat((a || {}).distance);
+  if (!secs || !Number.isFinite(dist) || dist <= 0) return null;
+  return dist / secs;
+}
+
+const ACTIVITY_RECORD_FIELDS = [
+  { kind: "furthest", of: (a) => parseFloat((a || {}).distance) },
+  { kind: "longest", of: (a) => activitySeconds(a) },
+  { kind: "fastest", of: (a) => (activityType((a || {}).type).pace ? activitySpeed(a) : null) },
+];
+
+// id -> the record kinds that entry currently holds.
+function activityRecords(list) {
+  const groups = {};
+  (list || []).forEach((a) => {
+    const k = activityKey(a);
+    (groups[k] = groups[k] || []).push(a);
+  });
+  const out = {};
+  Object.values(groups).forEach((rows) => {
+    ACTIVITY_RECORD_FIELDS.forEach(({ kind, of }) => {
+      let top = null, topVal = -Infinity, have = 0;
+      rows.forEach((a) => {
+        const v = of(a);
+        if (!Number.isFinite(v)) return;
+        have += 1;
+        if (v > topVal) { topVal = v; top = a; }
+      });
+      if (have >= 2 && top) (out[top.id] = out[top.id] || []).push(kind);
+    });
+  });
+  return out;
+}
+
+// What the entry being written would beat. The entry being edited is left
+// out of the comparison, so re-saving it unchanged cannot announce that it
+// beat itself.
+function activityWouldBeat(draft, list, ignoreId) {
+  const key = activityKey(draft);
+  const rows = (list || []).filter((a) => a.id !== ignoreId && activityKey(a) === key);
+  if (!rows.length) return [];
+  return ACTIVITY_RECORD_FIELDS.filter(({ of }) => {
+    const mine = of(draft);
+    if (!Number.isFinite(mine)) return false;
+    const theirs = rows.map(of).filter((v) => Number.isFinite(v));
+    return theirs.length > 0 && mine > Math.max(...theirs);
+  }).map((f) => f.kind);
 }
 
 function activityLabel(a) {
@@ -7884,8 +7985,9 @@ const ACTIVITY_ICONS = {
    it. Opening it shows the last few activities and the form, and the
    form is deliberately four fields — type, time, distance, effort —
    rather than a second workout screen. */
-function ActivityPanel({ onChanged }) {
+function ActivityPanel({ onChanged, openSignal }) {
   const [list, setList] = useState([]);
+  const panelRef = useRef(null);
   const [open, setOpen] = useState(false);
   const [adding, setAdding] = useState(false);
   const [type, setType] = useState("run");
@@ -7914,11 +8016,27 @@ function ActivityPanel({ onChanged }) {
     return () => { cancelled = true; };
   }, []);
 
+  // Log Cardio on the home screen points here. The panel sits at the foot
+  // of a long page, so opening it without scrolling to it would look like
+  // the button did nothing at all.
+  useEffect(() => {
+    if (!openSignal) return;
+    setOpen(true);
+    reset();
+    setAdding(true);
+    const el = panelRef.current;
+    if (el && el.scrollIntoView) {
+      requestAnimationFrame(() => el.scrollIntoView({ behavior: "smooth", block: "start" }));
+    }
+  }, [openSignal]);
+
   const chosen = activityType(type);
   const draft = { type, minutes, seconds, distance };
   const secs = activitySeconds(draft);
   const pace = activityPace(draft);
   const recent = [...list].sort((a, b) => (sessionTime(a) || 0) - (sessionTime(b) || 0)).reverse();
+  const records = activityRecords(list);
+  const beating = adding ? activityWouldBeat({ type, name, minutes, seconds, distance }, list, editingId) : [];
 
   function reset() {
     setAdding(false);
@@ -7994,9 +8112,10 @@ function ActivityPanel({ onChanged }) {
     minWidth: 0,
   };
   const legend = { color: COLORS.textDim, fontSize: 10.5, fontFamily: "'Oswald', sans-serif", letterSpacing: 1, textTransform: "uppercase", marginBottom: 6 };
+  const chip = { display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0, border: `1px solid ${COLORS.accent}`, borderRadius: 999, padding: "1px 6px", color: COLORS.accent, fontFamily: "'Oswald', sans-serif", fontSize: 9.5, letterSpacing: 0.6, textTransform: "uppercase", lineHeight: 1.6 };
 
   return (
-    <div data-tour="activity-panel" style={{ borderTop: `1px solid ${COLORS.line}`, paddingTop: 24, marginBottom: 40 }}>
+    <div ref={panelRef} data-tour="activity-panel" data-testid="activity-panel" style={{ borderTop: `1px solid ${COLORS.line}`, paddingTop: 24, marginBottom: 40, scrollMarginTop: 12 }}>
       <button
         onClick={() => setOpen((v) => !v)}
         style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, background: "transparent", border: "none", padding: 0, marginBottom: open ? 14 : 0, textAlign: "left" }}
@@ -8025,14 +8144,33 @@ function ActivityPanel({ onChanged }) {
             </div>
           )}
 
-          {recent.slice(0, 4).map((a) => {
+          {/* Four rows deep and scrolled, rather than the first four and the
+              rest nowhere. The list used to be cut at four with no way to
+              reach the fifth; it is the whole history now, in a box the
+              same height. overscroll-behavior keeps the flick inside it
+              instead of carrying the page away once it hits the end. */}
+          <div
+            data-testid="activity-list"
+            style={recent.length > 4
+              ? { maxHeight: 268, overflowY: "auto", overscrollBehavior: "contain", WebkitOverflowScrolling: "touch", marginRight: -3, paddingRight: 3 }
+              : undefined}
+          >
+          {recent.map((a) => {
             const p = activityPace(a);
+            const recs = records[a.id];
             return (
-              <div key={a.id} style={{ display: "flex", alignItems: "center", gap: 10, background: COLORS.surface, border: `1px solid ${COLORS.line}`, borderRadius: 12, padding: "11px 13px", marginBottom: 8 }}>
+              <div key={a.id} data-testid="activity-row" style={{ display: "flex", alignItems: "center", gap: 10, background: COLORS.surface, border: `1px solid ${recs ? hexToRgba(COLORS.accent, 0.45) : COLORS.line}`, borderRadius: 12, padding: "11px 13px", marginBottom: 8 }}>
                 <span style={{ color: COLORS.accent, flexShrink: 0, display: "flex" }}>{ACTIVITY_ICONS[a.type] || ACTIVITY_ICONS.other}</span>
                 <span style={{ flex: 1, minWidth: 0 }}>
-                  <span style={{ display: "block", color: COLORS.text, fontFamily: "'Oswald', sans-serif", fontSize: 13.5, textTransform: "uppercase", lineHeight: 1.2 }}>
-                    {activityLabel(a)}
+                  <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                    <span style={{ color: COLORS.text, fontFamily: "'Oswald', sans-serif", fontSize: 13.5, textTransform: "uppercase", lineHeight: 1.2, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {activityLabel(a)}
+                    </span>
+                    {recs && (
+                      <span data-testid="activity-record" title={`Your ${recs.join(" and ")} ${activityLabel(a).toLowerCase()}`} style={chip}>
+                        <Trophy size={9} /> {recs.join(" · ")}
+                      </span>
+                    )}
                   </span>
                   <span style={{ display: "block", color: COLORS.textDim, fontSize: 11, fontFamily: "'JetBrains Mono', monospace", marginTop: 3 }}>
                     {a.date} · {formatDuration(activitySeconds(a))}
@@ -8073,6 +8211,12 @@ function ActivityPanel({ onChanged }) {
               </div>
             );
           })}
+          </div>
+          {recent.length > 4 && (
+            <div style={{ color: COLORS.textDim, fontSize: 11, marginTop: 8, marginBottom: 10 }}>
+              Scroll the list for the rest of your {recent.length}.
+            </div>
+          )}
 
           {!adding ? (
             <button
@@ -8161,22 +8305,50 @@ function ActivityPanel({ onChanged }) {
                 />
               )}
 
-              <div style={legend}>How long{chosen.distanceUnit ? " and how far" : ""}</div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
-                <input type="number" inputMode="numeric" placeholder="min" value={minutes} onChange={(e) => setMinutes(e.target.value)} style={{ ...field, flex: 1 }} />
-                <input type="number" inputMode="numeric" placeholder="sec" value={seconds} onChange={(e) => setSeconds(e.target.value)} style={{ ...field, flex: 1 }} />
-                {chosen.distanceUnit && (
-                  <input type="number" inputMode="decimal" placeholder={chosen.distanceUnit} value={distance} onChange={(e) => setDistance(e.target.value)} style={{ ...field, flex: 1 }} />
-                )}
+              {/* Labels above the boxes rather than placeholders inside
+                  them: a placeholder is gone the moment you type, which is
+                  exactly when you want to know whether the 30 you just put
+                  in was minutes or kilometres. */}
+              <div style={{ display: "flex", alignItems: "flex-end", gap: 8, marginBottom: 10 }}>
+                {[
+                  { k: "min", label: "Minutes", value: minutes, set: setMinutes, mode: "numeric" },
+                  { k: "sec", label: "Seconds", value: seconds, set: setSeconds, mode: "numeric" },
+                  ...(chosen.distanceUnit
+                    ? [{ k: "dist", label: `Distance ${chosen.distanceUnit}`, value: distance, set: setDistance, mode: "decimal" }]
+                    : []),
+                ].map((f) => (
+                  <label key={f.k} style={{ flex: 1, minWidth: 0 }}>
+                    <span style={{ ...legend, display: "block", marginBottom: 4 }}>{f.label}</span>
+                    <input
+                      type="number"
+                      inputMode={f.mode}
+                      value={f.value}
+                      onChange={(e) => f.set(e.target.value)}
+                      style={{ ...field, width: "100%", textAlign: "center" }}
+                    />
+                  </label>
+                ))}
               </div>
-              {pace && (
-                <div style={{ color: COLORS.accent, fontSize: 12, fontFamily: "'JetBrains Mono', monospace", marginTop: -6, marginBottom: 12 }}>
-                  {formatDuration(secs)} · {pace}
-                </div>
-              )}
+
+              {/* One line that always says what the app has understood so
+                  far, so the numbers above are confirmed back rather than
+                  just accepted. The records it would beat sit on the same
+                  line, because that is the moment they are worth knowing. */}
+              <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 7, marginBottom: 12, minHeight: 19 }}>
+                <span data-testid="cardio-readout" style={{ color: secs ? COLORS.text : COLORS.textDim, fontSize: 12.5, fontFamily: "'JetBrains Mono', monospace" }}>
+                  {secs ? formatDuration(secs) : "no time yet"}
+                  {distance !== "" && Number(distance) > 0 && chosen.distanceUnit ? ` · ${distance}${chosen.distanceUnit}` : ""}
+                  {pace ? ` · ${pace}` : ""}
+                </span>
+                {beating.map((kind) => (
+                  <span key={kind} data-testid="cardio-record-hint" style={chip}>
+                    <Trophy size={10} /> {kind} yet
+                  </span>
+                ))}
+              </div>
 
               <div style={legend}>Effort — RPE</div>
-              <div style={{ display: "flex", gap: 4, marginBottom: 8 }}>
+              <div style={{ display: "flex", gap: 4, marginBottom: 4 }}>
                 {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => {
                   const active = rpe === n;
                   return (
@@ -8201,6 +8373,11 @@ function ActivityPanel({ onChanged }) {
                     </button>
                   );
                 })}
+              </div>
+              {/* The numbers mean nothing on their own. Three words under
+                  the scale is the whole explanation anyone needs. */}
+              <div style={{ display: "flex", justifyContent: "space-between", color: COLORS.textDim, fontSize: 9.5, fontFamily: "'Oswald', sans-serif", letterSpacing: 0.8, textTransform: "uppercase", marginBottom: 8 }}>
+                <span>Easy</span><span>Hard</span><span>All out</span>
               </div>
               <div style={{ color: COLORS.textDim, fontSize: 11, lineHeight: 1.45, marginBottom: 12 }}>
                 {chosen.primary.length || chosen.secondary.length
@@ -8267,7 +8444,7 @@ function DailyQuote() {
   );
 }
 
-function HomeScreen({ onStart, onViewHistory, onViewPB, onViewProgress, onStartTemplate, onResumeWorkout, onViewSettings, onViewSuggested, onViewVolume, onViewStreak, onViewOneRM, onViewExerciseDb, onOpenProgramme, onStartProgrammeDay, onViewProgrammeStats, onNewProgramme, reloadKey, activeProgramme, settings, subscribed, graceDaysLeft, onViewPaywall }) {
+function HomeScreen({ onStart, onFreeWorkout, onViewHistory, onViewPB, onViewProgress, onStartTemplate, onResumeWorkout, onViewSettings, onViewSuggested, onViewVolume, onViewStreak, onViewOneRM, onViewExerciseDb, onOpenProgramme, onStartProgrammeDay, onViewProgrammeStats, onNewProgramme, reloadKey, activeProgramme, settings, subscribed, graceDaysLeft, onViewPaywall }) {
   const [dates, setDates] = useState({});
   const [loading, setLoading] = useState(true);
   const [recentSessions, setRecentSessions] = useState([]);
@@ -8283,6 +8460,11 @@ function HomeScreen({ onStart, onViewHistory, onViewPB, onViewProgress, onStartT
   // Bumped when an activity is logged or deleted, so the readiness map
   // redraws without a full screen reload.
   const [activityTick, setActivityTick] = useState(0);
+  // Bumped by Log Cardio, which opens the panel at the foot of the page and
+  // scrolls down to it. A counter rather than a boolean, so pressing it
+  // again with the panel already open still re-opens the form and brings it
+  // back into view.
+  const [cardioSignal, setCardioSignal] = useState(0);
   const [load, setLoad] = useState({ ratio: null, ready: false });
 
   useEffect(() => {
@@ -8443,12 +8625,27 @@ function HomeScreen({ onStart, onViewHistory, onViewPB, onViewProgress, onStartT
               <Play size={18} /> Start {nextDay.name}
             </button>
           </div>
-          <button
-            onClick={onStart}
-            style={{ width: "100%", background: "transparent", border: `1px solid ${COLORS.line}`, borderRadius: 12, padding: "12px 0", color: COLORS.textDim, fontSize: 12.5, fontFamily: "'Oswald', sans-serif", textTransform: "uppercase", letterSpacing: 0.5 }}
-          >
-            New programme or free workout
-          </button>
+          {/* The two things you do that are not the programme, side by
+              side. This was one button reading "New programme or free
+              workout", which buried the common case — a one-off session —
+              behind a chooser, and left cardio with no way in from here at
+              all. Starting a new programme lives on the programme screen
+              now, next to the one it would replace. */}
+          <div style={{ display: "flex", gap: 8 }}>
+            {[
+              { key: "free", label: "Free workout", icon: <Dumbbell size={14} />, onClick: onFreeWorkout, testid: "home-free-workout" },
+              { key: "cardio", label: "Log cardio", icon: <Footprints size={14} />, onClick: () => setCardioSignal((n) => n + 1), testid: "home-log-cardio" },
+            ].map((b) => (
+              <button
+                key={b.key}
+                data-testid={b.testid}
+                onClick={b.onClick}
+                style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 7, background: "transparent", border: `1px solid ${COLORS.line}`, borderRadius: 12, padding: "12px 0", color: COLORS.textDim, fontSize: 12.5, fontFamily: "'Oswald', sans-serif", textTransform: "uppercase", letterSpacing: 0.5 }}
+              >
+                {b.icon} {b.label}
+              </button>
+            ))}
+          </div>
         </div>
       ) : (
         <div style={{ marginBottom: templates.length > 0 ? 20 : 28 }}>
@@ -8475,12 +8672,26 @@ function HomeScreen({ onStart, onViewHistory, onViewPB, onViewProgress, onStartT
             <Dumbbell size={20} />
             Start Workout
           </button>
-          <button
-            onClick={onNewProgramme}
-            style={{ width: "100%", background: "transparent", border: `1px solid ${COLORS.accent}`, borderRadius: 12, padding: "12px 0", color: COLORS.accent, fontSize: 12.5, fontFamily: "'Oswald', sans-serif", textTransform: "uppercase", letterSpacing: 0.5, display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
-          >
-            <Plus size={14} /> Start a programme
-          </button>
+          {/* The same pair as the programme branch above: the thing that is
+              not a lifting session sits beside the thing that starts one.
+              Start a programme keeps the accent border, because with no
+              programme running it is the suggestion, not just an option. */}
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              data-testid="home-new-programme"
+              onClick={onNewProgramme}
+              style={{ flex: 1, minWidth: 0, background: "transparent", border: `1px solid ${COLORS.accent}`, borderRadius: 12, padding: "12px 0", color: COLORS.accent, fontSize: 12.5, fontFamily: "'Oswald', sans-serif", textTransform: "uppercase", letterSpacing: 0.5, display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+            >
+              <Plus size={14} /> Start programme
+            </button>
+            <button
+              data-testid="home-log-cardio"
+              onClick={() => setCardioSignal((n) => n + 1)}
+              style={{ flex: 1, minWidth: 0, background: "transparent", border: `1px solid ${COLORS.line}`, borderRadius: 12, padding: "12px 0", color: COLORS.textDim, fontSize: 12.5, fontFamily: "'Oswald', sans-serif", textTransform: "uppercase", letterSpacing: 0.5, display: "flex", alignItems: "center", justifyContent: "center", gap: 7 }}
+            >
+              <Footprints size={14} /> Log cardio
+            </button>
+          </div>
         </div>
       )}
 
@@ -8669,7 +8880,7 @@ function HomeScreen({ onStart, onViewHistory, onViewPB, onViewProgress, onStartT
         </div>
       </div>
 
-      <ActivityPanel onChanged={() => setActivityTick((n) => n + 1)} />
+      <ActivityPanel openSignal={cardioSignal} onChanged={() => setActivityTick((n) => n + 1)} />
     </div>
   );
 }
@@ -9233,12 +9444,13 @@ function GuidedProgrammeWizard({ onBack, onCreate, onDecline }) {
   );
 }
 
-function ProgrammeScreen({ programme: programmeProp, onBack, onStartDay, onFinishProgramme, onViewStats, onProgrammeChange }) {
+function ProgrammeScreen({ programme: programmeProp, onBack, onStartDay, onFinishProgramme, onViewStats, onProgrammeChange, onNewProgramme }) {
   const [programme, setProgramme] = useState(programmeProp || null);
   const [loading, setLoading] = useState(!programmeProp);
   const [confirmingFinish, setConfirmingFinish] = useState(false);
   const [openDay, setOpenDay] = useState(null); // day key whose exercises are showing
   const [addTo, setAddTo] = useState(null); // day key being added to
+  const [reordering, setReordering] = useState(false); // day-order mode
 
   useEffect(() => {
     let cancelled = false;
@@ -9295,6 +9507,28 @@ function ProgrammeScreen({ programme: programmeProp, onBack, onStartDay, onFinis
       [next[index], next[to]] = [next[to], next[index]];
       return next;
     });
+
+  // Reordering the days is a different operation from reordering one day's
+  // exercises: it rewrites the cycle, and the cycle is what decides which
+  // session comes next. That is why it gets a mode of its own rather than a
+  // third arrow on the day cards. The cards are listed with the next workout
+  // first, which is right for starting one and wrong for ordering them — an
+  // up arrow there would move a row and the rotation with it, so the row
+  // appears not to move. In this mode the days are shown in true cycle order
+  // with the next session named above them, and that name updates as you go,
+  // because moving a day past the one you last trained is exactly how you
+  // change what you train next.
+  async function moveDay(index, delta) {
+    if (!programme) return;
+    const to = index + delta;
+    if (to < 0 || to >= programme.days.length) return;
+    const days = [...programme.days];
+    [days[index], days[to]] = [days[to], days[index]];
+    const next = { ...programme, days };
+    setProgramme(next);
+    await saveActiveProgramme(next);
+    if (onProgrammeChange) onProgrammeChange(next);
+  }
 
   if (loading) {
     return (
@@ -9364,10 +9598,64 @@ function ProgrammeScreen({ programme: programmeProp, onBack, onStartDay, onFinis
           )}
         </div>
 
-        <div style={{ color: COLORS.textDim, fontSize: 11, fontFamily: "'Oswald', sans-serif", letterSpacing: 1.5, textTransform: "uppercase", marginBottom: 10 }}>
-          Your workouts
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 10 }}>
+          <span style={{ color: COLORS.textDim, fontSize: 11, fontFamily: "'Oswald', sans-serif", letterSpacing: 1.5, textTransform: "uppercase" }}>
+            {reordering ? "Workout order" : "Your workouts"}
+          </span>
+          {programme.days.length > 1 && (
+            <button
+              data-testid="reorder-days"
+              onClick={() => { setReordering((v) => !v); setOpenDay(null); setAddTo(null); }}
+              style={{ flexShrink: 0, display: "flex", alignItems: "center", gap: 6, background: reordering ? COLORS.accent : COLORS.surfaceRaised, border: `1px solid ${reordering ? COLORS.accent : COLORS.line}`, borderRadius: 8, padding: "6px 12px", color: reordering ? COLORS.onAccent : COLORS.text, fontSize: 11.5, fontFamily: "'Oswald', sans-serif", textTransform: "uppercase", letterSpacing: 0.5 }}
+            >
+              {reordering ? <><Check size={12} /> Done</> : "Reorder"}
+            </button>
+          )}
         </div>
-        {ordered.map((day, i) => {
+
+        {reordering && (
+          <div data-testid="day-reorder">
+            <div style={{ color: COLORS.textDim, fontSize: 12.5, marginBottom: 12 }}>
+              The order you cycle through. Next session:{" "}
+              <span data-testid="next-day-name" style={{ color: COLORS.accent }}>{programme.days[nextIdx].name}</span>
+            </div>
+            {programme.days.map((day, di) => (
+              <div key={day.key} data-testid="programme-day" style={{ display: "flex", alignItems: "center", gap: 10, background: COLORS.surface, border: `1px solid ${di === nextIdx ? COLORS.accent : COLORS.line}`, borderRadius: 12, padding: "10px 12px", marginBottom: 8 }}>
+                <div style={{ width: 26, flexShrink: 0, borderRadius: 6, border: `1px solid ${COLORS.line}`, display: "flex", flexDirection: "column", overflow: "hidden", alignSelf: "stretch" }}>
+                  <button
+                    onClick={() => moveDay(di, -1)}
+                    disabled={di === 0}
+                    title="Move up"
+                    aria-label={`Move ${day.name} up`}
+                    style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", background: "transparent", border: "none", borderBottom: `1px solid ${COLORS.line}`, color: di === 0 ? COLORS.line : COLORS.textDim, padding: 0, minHeight: 22 }}
+                  >
+                    <ChevronUp size={14} />
+                  </button>
+                  <button
+                    onClick={() => moveDay(di, 1)}
+                    disabled={di === programme.days.length - 1}
+                    title="Move down"
+                    aria-label={`Move ${day.name} down`}
+                    style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", background: "transparent", border: "none", color: di === programme.days.length - 1 ? COLORS.line : COLORS.textDim, padding: 0, minHeight: 22 }}
+                  >
+                    <ChevronDown size={14} />
+                  </button>
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ color: COLORS.text, fontFamily: "'Oswald', sans-serif", fontSize: 15.5, textTransform: "uppercase", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{day.name}</div>
+                  <div style={{ color: COLORS.textDim, fontSize: 11.5, marginTop: 1 }}>
+                    {day.exercises.length} exercise{day.exercises.length === 1 ? "" : "s"}{di === nextIdx ? " \u00b7 next up" : ""}
+                  </div>
+                </div>
+              </div>
+            ))}
+            <div style={{ color: COLORS.textDim, fontSize: 11, marginTop: 2, marginBottom: 4 }}>
+              Saves as you move it. What comes next follows the cycle, so moving a day can change what you train next — the line above always says which.
+            </div>
+          </div>
+        )}
+
+        {!reordering && ordered.map((day, i) => {
           const isNext = i === 0;
           const lastDone = lastDoneForDay(programme, day.key);
           const isOpen = openDay === day.key;
@@ -9477,6 +9765,20 @@ function ProgrammeScreen({ programme: programmeProp, onBack, onStartDay, onFinis
             </div>
           );
         })}
+
+        {/* The way in to the builder used to be a button on Home reading
+            "New programme or free workout". That button is Free Workout
+            now, so the other half of it lives here, beside the programme a
+            new one would replace. */}
+        {!reordering && onNewProgramme && (
+          <button
+            data-testid="programme-new"
+            onClick={onNewProgramme}
+            style={{ width: "100%", marginTop: 6, display: "flex", alignItems: "center", justifyContent: "center", gap: 7, background: "transparent", border: `1px dashed ${COLORS.line}`, borderRadius: 12, padding: "12px 0", color: COLORS.textDim, fontSize: 12.5, fontFamily: "'Oswald', sans-serif", textTransform: "uppercase", letterSpacing: 0.5 }}
+          >
+            <Plus size={14} /> Start a new programme
+          </button>
+        )}
       </div>
     </div>
   );
@@ -17331,6 +17633,7 @@ export default function App() {
           graceDaysLeft={UNLOCKED_BUILD ? null : offlineGraceDaysLeft(license)}
           onViewPaywall={() => setScreenRaw("paywall")}
           onStart={() => setScreen("startChoice")}
+          onFreeWorkout={() => setScreen("split")}
           onViewHistory={() => setScreen("history")}
           onOpenProgramme={() => setScreen("programme")}
           onStartProgrammeDay={(day, programme) => startProgrammeDay(day, programme)}
@@ -17409,6 +17712,7 @@ export default function App() {
           onBack={() => setScreen("home")}
           onStartDay={(day, programme) => startProgrammeDay(day, programme)}
           onProgrammeChange={setCurrentProgramme}
+          onNewProgramme={() => setScreen("programmeBuilder")}
           onFinishProgramme={finishActiveProgrammeFlow}
           onViewStats={(prog) => { setStatsProgramme(prog); setStatsIsFinished(false); setScreen("programmeStats"); }}
         />
